@@ -94,6 +94,10 @@ class IPythonKernel(KernelBase):
         the Stop button looking broken. When that happens the kernel says so and
         raises ``ipykernel.interrupt.ForcedInterrupt`` if the user interrupts
         again shortly after. Needs Python 3.12.
+
+        Does not apply to cells using top-level ``await``: those run under
+        ``_cancel_on_sigint``, which turns SIGINT into task cancellation and
+        never raises KeyboardInterrupt for the escalator to observe.
         """,
     ).tag(config=True)
 
@@ -169,6 +173,7 @@ class IPythonKernel(KernelBase):
         self.shell.display_pub.pub_socket = self.iopub_socket  # type:ignore[attr-defined]
 
         self._interrupts = InterruptEscalator(report=self._report_ignored_interrupt)
+        self._handler_stderr = None
 
         self.comm_manager = comm.get_comm_manager()
 
@@ -333,11 +338,21 @@ class IPythonKernel(KernelBase):
         pass
 
     def _report_ignored_interrupt(self, message: str) -> None:
-        """Tell the user that the running code is ignoring interrupts."""
-        print(message, file=sys.stderr)
+        """Tell the user that the running code is ignoring interrupts.
+
+        Writes to the stream captured when the handler started, not to whatever
+        ``sys.stderr`` is now. Code that swallows ``BaseException`` is also
+        prone to redirecting stderr, and a warning that lands in the user's
+        capture buffer is worse than none: the escalation window opens anyway,
+        so their next Ctrl-C raises an unexplained ForcedInterrupt.
+        """
+        stream = self._handler_stderr if self._handler_stderr is not None else sys.stderr
+        print(message, file=stream)
 
     def _sigint_handler(self, signum, frame):
         """Raise KeyboardInterrupt, and watch for the code ignoring it."""
+        # note_interrupt must come first -- default_int_handler raises -- and it
+        # is written never to raise, so it cannot displace the KeyboardInterrupt
         self._interrupts.note_interrupt()
         signal.default_int_handler(signum, frame)
 
@@ -347,12 +362,19 @@ class IPythonKernel(KernelBase):
         # off the main thread (subshells) this raises, which leaves the
         # escalator disarmed, and signals do not reach those threads anyway
         self.saved_sigint_handler = signal.signal(signal.SIGINT, handler)
+        # grabbed before user code gets a chance to redirect sys.stderr
+        self._handler_stderr = sys.stderr
         self._interrupts.start()
 
     def post_handler_hook(self):
         """Restore the previous SIGINT handler."""
-        self._interrupts.stop()
-        signal.signal(signal.SIGINT, self.saved_sigint_handler)
+        try:
+            # a no-op unless this is the thread that armed it, so a subshell
+            # finishing a message cannot disarm the main thread's cell
+            self._interrupts.stop()
+        finally:
+            self._handler_stderr = None
+            signal.signal(signal.SIGINT, self.saved_sigint_handler)
 
     @contextmanager
     def _cancel_on_sigint(self, future):

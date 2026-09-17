@@ -27,8 +27,10 @@ SETTLE = 0.1
 WINDOW = 2.0
 
 SOURCE = """
-def swallow_forever(state):
-    while True:
+def swallow_forever(state, deadline):
+    # "forever" as far as the escalator is concerned, but bounded so that a
+    # failure to escalate fails the test instead of hanging CI
+    while time.monotonic() < deadline:
         try:
             time.sleep(0.005)
         except BaseException:
@@ -83,7 +85,7 @@ def escalator(settle=SETTLE, window=WINDOW):
     saved = signal.signal(signal.SIGINT, handler)
     esc.start()
     try:
-        yield reports
+        yield reports, esc
     finally:
         esc.stop()
         signal.signal(signal.SIGINT, saved)
@@ -101,11 +103,11 @@ def _interrupt_in(delay):
 
 def test_second_interrupt_forces_the_cell_to_stop():
     state = {"caught": 0}
-    with escalator() as reports:
+    with escalator() as (reports, _esc):
         _interrupt_in(0.2)
         _interrupt_in(0.6)
         with pytest.raises(ForcedInterrupt) as excinfo:
-            USER["swallow_forever"](state)
+            USER["swallow_forever"](state, time.monotonic() + 30)
     assert reports == [MESSAGE.format(window=WINDOW)]
     assert "<user cell>" in str(excinfo.value)
     assert "swallow_forever" in str(excinfo.value)
@@ -115,7 +117,7 @@ def test_second_interrupt_forces_the_cell_to_stop():
 def test_one_interrupt_only_warns():
     """A single ignored interrupt is reported, and the code keeps running."""
     state = {"caught": 0}
-    with escalator() as reports:
+    with escalator() as (reports, _esc):
         _interrupt_in(0.2)
         USER["swallow_until"](state, time.monotonic() + 0.8)
     assert reports == [MESSAGE.format(window=WINDOW)]
@@ -124,7 +126,7 @@ def test_one_interrupt_only_warns():
 
 def test_catching_to_clean_up_and_re_raising_is_quiet():
     state = {"cleaned": 0}
-    with escalator(settle=0.5) as reports:
+    with escalator(settle=0.5) as (reports, _esc):
         _interrupt_in(0.2)
         with pytest.raises(KeyboardInterrupt):
             USER["cleanup_and_reraise"](state)
@@ -133,7 +135,7 @@ def test_catching_to_clean_up_and_re_raising_is_quiet():
 
 
 def test_an_honoured_interrupt_is_quiet():
-    with escalator() as reports:
+    with escalator() as (reports, _esc):
         _interrupt_in(0.2)
         with pytest.raises(KeyboardInterrupt):
             USER["never_catches"]({})
@@ -143,17 +145,67 @@ def test_an_honoured_interrupt_is_quiet():
 def test_a_catch_inside_the_kernel_is_quiet():
     """IPython's own ``except`` means the interrupt worked, not that it was lost."""
     state = {"caught": 0}
-    with escalator() as reports:
+    with escalator() as (reports, _esc):
         _interrupt_in(0.2)
         KERNEL["swallow_until"](state, time.monotonic() + 0.6)
     assert reports == []
     assert state["caught"] == 1
 
 
+def test_a_kernel_catch_settles_a_pending_escalation():
+    """A catch inside IPython means the interrupt landed, so nothing stays armed.
+
+    Regression test: IPython runs ``showtraceback`` and the whole of ``ultratb``
+    from inside ``run_code``'s own ``except`` block. The sequence that matters
+    is a second interrupt arming ``_force`` while execution is somewhere the
+    escalator cannot act on -- deep in a C call, say -- so that the next
+    ``except`` reached is IPython's, not the user's. If ``_force`` survived that
+    catch, a later interrupt handled anywhere in the traceback machinery would
+    raise ForcedInterrupt out of the error-reporting path, where nothing
+    catches it.
+    """
+    state = {"caught": 0}
+    with escalator() as (reports, esc):
+        _interrupt_in(0.2)
+        USER["swallow_until"](state, time.monotonic() + 0.5)
+        assert reports == [MESSAGE.format(window=WINDOW)]
+
+        # the second interrupt lands where no user ``except`` is reached
+        esc.note_interrupt()
+        assert esc._force is True
+
+        _interrupt_in(0.2)
+        KERNEL["swallow_until"](state, time.monotonic() + 0.5)
+        assert esc._force is False
+        assert esc._offered_at is None
+
+        # and a later catch in user code is not retroactively forced
+        _interrupt_in(0.2)
+        USER["swallow_until"](state, time.monotonic() + 0.4)
+    assert state["caught"] == 3  # one delivered signal each; note_interrupt sends none
+
+
+def test_a_subshell_finishing_does_not_disarm_the_main_thread():
+    """``post_handler_hook`` runs for every subshell message; stop() must ignore those."""
+    state = {"caught": 0}
+    with escalator() as (reports, esc):
+        _interrupt_in(0.2)
+        USER["swallow_until"](state, time.monotonic() + 0.4)
+
+        # what post_handler_hook does when a subshell finishes a message
+        subshell = threading.Thread(target=esc.stop)
+        subshell.start()
+        subshell.join()
+        assert esc._thread_ident is not None
+
+        USER["swallow_until"](state, time.monotonic() + 0.4)
+    assert reports == [MESSAGE.format(window=WINDOW)]
+
+
 def test_escalation_window_closes():
     """Once the window has passed, the next interrupt starts again from scratch."""
     state = {"caught": 0}
-    with escalator(window=0.4) as reports:
+    with escalator(window=0.4) as (reports, _esc):
         _interrupt_in(0.2)
         _interrupt_in(1.2)
         USER["swallow_until"](state, time.monotonic() + 1.6)
@@ -172,14 +224,22 @@ while True:
 """
 
 
+def _wait_for_stdout(kc, timeout=20):
+    return _wait_for_stream(kc, "stdout", timeout)
+
+
 def _wait_for_stderr(kc, timeout=20):
+    return _wait_for_stream(kc, "stderr", timeout)
+
+
+def _wait_for_stream(kc, name, timeout=20):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             msg = kc.get_iopub_msg(timeout=0.5)
         except queue.Empty:
             continue
-        if msg["msg_type"] == "stream" and msg["content"]["name"] == "stderr":
+        if msg["msg_type"] == "stream" and msg["content"]["name"] == name:
             return msg["content"]["text"]
     return ""
 
@@ -198,6 +258,9 @@ def test_forced_interrupt_end_to_end():
         assert reply["content"]["status"] == "error"
         assert reply["content"]["ename"] == "ForcedInterrupt"
 
-        # the kernel survives, and only the first interrupt was swallowed
+        # the kernel survives, and only the first interrupt was swallowed:
+        # ForcedInterrupt is raised at handler *entry*, so the second one is
+        # never counted by the ``except`` that caught the first
         msg_id = kc.execute("print(swallowed)")
         get_reply(kc, msg_id, TIMEOUT)
+        assert _wait_for_stdout(kc).strip() == "1"

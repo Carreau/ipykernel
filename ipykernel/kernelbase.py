@@ -58,6 +58,7 @@ from zmq.eventloop.zmqstream import ZMQStream
 from ipykernel.jsonutil import json_clean
 
 from ._version import kernel_protocol_version
+from .interrupt import ForcedInterrupt
 from .iostream import OutStream
 from .utils import LazyDict, _async_in_context
 
@@ -490,8 +491,10 @@ class Kernel(SingletonConfigurable):
                     await result
             except Exception:
                 self.log.error("Exception in message handler:", exc_info=True)  # noqa: G201
-            except KeyboardInterrupt:
-                # Ctrl-c shouldn't crash the kernel here.
+            except (KeyboardInterrupt, ForcedInterrupt):
+                # Ctrl-c shouldn't crash the kernel here. ForcedInterrupt is a
+                # BaseException and is normally reported by the shell as a cell
+                # error; this is the backstop for one that escapes instead.
                 self.log.error("KeyboardInterrupt caught in kernel.")
             finally:
                 try:

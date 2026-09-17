@@ -69,15 +69,41 @@ def _kernel_dirs() -> tuple[str, ...]:
 
     IPython's ``run_code`` and the kernel's message dispatch both catch
     KeyboardInterrupt on purpose. Those catches mean the interrupt worked.
+
+    Why the file, and not the call stack
+    ------------------------------------
+    ``InteractiveShell.run_code`` marks its own frame with
+    ``__tracebackhide__ = "__ipython_bottom__"``; IPython's traceback machinery
+    reads that marker to find where the user's stack begins, and walking
+    ``f_back`` for it looks like a more principled test than matching paths.
+    It is not usable here, because it answers a subtly different question.
+
+    The marker says "this frame is below ``run_code``", i.e. *when* the handler
+    runs. What matters here is *who wrote* the handler. IPython calls plenty of
+    its own code below its own marker: ``showtraceback`` and the whole of
+    ``ultratb`` run from inside ``run_code``'s ``except`` block, and the display
+    formatters run from ``sys.displayhook`` during the cell itself. A
+    ``KeyboardInterrupt`` handled in any of those is below the marker but is
+    emphatically not the user ignoring an interrupt -- and escalating there
+    raises ``ForcedInterrupt`` out of the error-reporting path, where nothing
+    catches it.
+
+    The one case the marker gets right and this does not is a user cell that
+    swallows an interrupt inside ``asyncio``/``anyio``. That is moot in
+    practice: a cell that reaches the async machinery has top-level ``await``,
+    which routes through ``IPythonKernel._cancel_on_sigint``, and that replaces
+    the SIGINT handler outright so the escalator is never armed at all.
     """
     # compared against co_filename as plain prefixes, so do not resolve
-    # symlinks here: that would stop matching the paths the compiler recorded
-    dirs = {str(Path(__file__).parent)}
+    # symlinks here: that would stop matching the paths the compiler recorded.
+    # os.sep is appended so that ".../IPython" does not also match a sibling
+    # directory whose name merely starts with it
+    dirs = {str(Path(__file__).parent) + "/"}
     for name in ("IPython", "asyncio", "anyio"):
         module = sys.modules.get(name)
         path = getattr(module, "__file__", None)
         if path:
-            dirs.add(str(Path(path).parent))
+            dirs.add(str(Path(path).parent) + "/")
     return tuple(dirs)
 
 
@@ -93,6 +119,11 @@ class InterruptEscalator:
     ``except`` block is entered. That point is outside the ``try`` which caught
     the interrupt, so the raise escapes the loop instead of being caught again.
 
+    Three threads touch this object: the one running user code (via the
+    monitoring callback), the main thread inside the SIGINT handler, and the
+    timer threads. A reentrant lock guards the state they share -- reentrant
+    because a SIGINT is delivered on the thread that may already hold it.
+
     Needs Python 3.12. On older versions every method here does nothing.
     """
 
@@ -106,12 +137,19 @@ class InterruptEscalator:
         self._window = window
         self._settle = settle
         self._kernel_dirs = _kernel_dirs()
+        # reentrant: note_interrupt runs in a signal handler, on a thread that
+        # may already be inside one of these methods
+        self._lock = threading.RLock()
         self._thread_ident: int | None = None
         self._claimed = False
         self._watching = False
         self._offered_at: float | None = None
         self._force = False
         self._timer: threading.Timer | None = None
+        #: bumped whenever a message handler starts or ends, so that a timer
+        #: whose callback had already begun when the handler finished cannot
+        #: apply its effects to the next one
+        self._generation = 0
 
     @property
     def available(self) -> bool:
@@ -124,47 +162,86 @@ class InterruptEscalator:
         """Arm for the message handler that is about to run."""
         if not _available:
             return
-        self._thread_ident = threading.get_ident()
-        self._reset()
+        with self._lock:
+            self._generation += 1
+            self._thread_ident = threading.get_ident()
+            self._reset()
 
     def stop(self) -> None:
-        """Disarm once the message handler is done."""
+        """Disarm once the message handler is done.
+
+        A no-op unless called from the thread that armed it: subshells dispatch
+        their own messages on their own threads, and each one ends by calling
+        ``post_handler_hook``. Without this guard, any subshell message -- a
+        bare ``kernel_info_request`` -- would disarm the escalator watching the
+        cell running on the main thread.
+        """
         if not _available:
             return
-        self._thread_ident = None
-        self._reset()
+        with self._lock:
+            if self._thread_ident != threading.get_ident():
+                return
+            self._generation += 1
+            self._thread_ident = None
+            self._reset()
 
     def note_interrupt(self) -> None:
         """Record that an interrupt is being delivered.
 
-        Runs inside the SIGINT handler, so it must not raise.
+        Runs inside the SIGINT handler, and the caller raises the
+        ``KeyboardInterrupt`` only after this returns, so nothing here may
+        raise: an exception would replace the interrupt the user asked for with
+        an unrelated error, and the Stop button would appear to do nothing.
         """
-        if not _available or self._thread_ident is None:
+        if not _available:
             return
-        offered = self._offered_at
-        if offered is not None and time.monotonic() - offered <= self._window:
-            self._force = True
-        self._watch(True)
+        try:
+            with self._lock:
+                if self._thread_ident is None:
+                    return
+                offered = self._offered_at
+                if offered is not None and time.monotonic() - offered <= self._window:
+                    self._force = True
+                    # hold the escalation open until the code actually reaches
+                    # an ``except``: it may be deep in a C call right now
+                    self._cancel_timer()
+                self._watch(True)
+        except Exception:  # noqa: S110
+            pass
 
     # -- sys.monitoring ---------------------------------------------------
 
     def _on_exception_handled(self, code: CodeType, offset: int, exception: BaseException) -> None:
         if threading.get_ident() != self._thread_ident:
             return
+        # cheap gate first, so ordinary exceptions cost only an isinstance
         if not isinstance(exception, (KeyboardInterrupt, ForcedInterrupt)):
             return
         if code.co_filename.startswith(self._kernel_dirs):
-            # the kernel or IPython caught it, which means it worked
+            # the kernel, IPython or the event loop caught it on purpose, which
+            # means the interrupt reached its destination. Anything pending is
+            # settled: leaving _force armed here would let a later catch inside
+            # IPython's own traceback machinery raise ForcedInterrupt from a
+            # place no caller expects it.
+            with self._lock:
+                self._cancel_timer()
+                self._offered_at = None
+                self._force = False
+                self._watch(False)
             return
-        if self._force:
-            self._force = False
-            self._offered_at = None
-            self._cancel_timer()
-            self._watch(False)
+        with self._lock:
+            forced = self._force
+            if forced:
+                self._force = False
+                self._offered_at = None
+                self._cancel_timer()
+                self._watch(False)
+            elif self._offered_at is None and self._timer is None:
+                self._start_timer(self._settle, self._offer)
+        if forced:
+            # raised outside the lock: this unwinds the user's stack
             msg = f"interrupt was caught and ignored at {_location(code, offset)}"
             raise ForcedInterrupt(msg)
-        if self._offered_at is None and self._timer is None:
-            self._start_timer(self._settle, self._offer)
 
     def _claim(self) -> bool:
         """Take the monitoring tool id, held only while an interrupt is live."""
@@ -181,7 +258,7 @@ class InterruptEscalator:
         return True
 
     def _watch(self, on: bool) -> None:
-        """Turn the EXCEPTION_HANDLED event on or off."""
+        """Turn the EXCEPTION_HANDLED event on or off. Caller holds the lock."""
         mon = sys.monitoring
         if on:
             if not self._watching and self._claim():
@@ -206,38 +283,54 @@ class InterruptEscalator:
 
     # -- timers -----------------------------------------------------------
 
-    def _start_timer(self, delay: float, target: t.Callable[[], None]) -> None:
-        timer = threading.Timer(delay, target)
+    def _start_timer(self, delay: float, target: t.Callable[[], str | None]) -> None:
+        """Replace the pending timer with a new one. Caller holds the lock."""
+        self._cancel_timer()
+        timer = threading.Timer(delay, self._fire_timer, (target, self._generation))
         timer.daemon = True
         self._timer = timer
         timer.start()
 
     def _cancel_timer(self) -> None:
+        """Caller holds the lock."""
         timer, self._timer = self._timer, None
         if timer is not None:
             timer.cancel()
 
-    def _offer(self) -> None:
-        """Tell the user a second interrupt will be forced through."""
-        self._timer = None
+    def _fire_timer(self, target: t.Callable[[], str | None], generation: int) -> None:
+        """Run a timer callback, unless its message handler is already over."""
+        with self._lock:
+            if generation != self._generation:
+                # cancel() lost the race with the timer thread starting; the
+                # handler this timer was armed for has since finished
+                return
+            self._timer = None
+            message = target()
+        # reporting can block on iopub, so do it with the lock released
+        if message is not None:
+            try:
+                self._report(message)
+            except Exception:  # noqa: S110
+                pass
+
+    def _offer(self) -> str | None:
+        """Open the escalation window. Caller holds the lock."""
         if self._thread_ident is None:
             # the handler finished: the interrupt did its job after all
-            return
+            return None
         self._offered_at = time.monotonic()
         self._start_timer(self._window, self._expire)
-        try:
-            self._report(MESSAGE.format(window=self._window))
-        except Exception:  # noqa: S110
-            pass
+        return MESSAGE.format(window=self._window)
 
-    def _expire(self) -> None:
-        """Close the escalation window and stop watching."""
-        self._timer = None
+    def _expire(self) -> str | None:
+        """Close the escalation window and stop watching. Caller holds the lock."""
         self._offered_at = None
         self._force = False
         self._release()
+        return None
 
     def _reset(self) -> None:
+        """Caller holds the lock."""
         self._cancel_timer()
         self._release()
         self._offered_at = None
